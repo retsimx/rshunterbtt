@@ -25,18 +25,41 @@ pub fn should_reinit(failed_acquisitions: u32) -> bool {
     failed_acquisitions >= MAX_FAILED_ACQUISITIONS
 }
 
-#[derive(Default)]
-pub struct AdapterSlot {
-    adapter: Option<Adapter>,
+#[derive(Clone, Debug)]
+pub struct AdapterSlot<M = Manager, A = Adapter> {
+    manager: Option<M>,
+    adapter: Option<A>,
     scan_active: bool,
     failed_acquisitions: u32,
 }
 
-impl AdapterSlot {
+impl<M, A> Default for AdapterSlot<M, A> {
+    fn default() -> Self {
+        Self {
+            manager: None,
+            adapter: None,
+            scan_active: false,
+            failed_acquisitions: 0,
+        }
+    }
+}
+
+impl<M, A> AdapterSlot<M, A> {
+    /// Clear the cached adapter and retry state while retaining the BlueZ
+    /// `Manager`. On Linux `btleplug::platform::Manager::new()` spawns a
+    /// detached `dbus-tokio` background task whose D-Bus connection stays open
+    /// for the life of the process, so recreating `Manager` on fifth-failure
+    /// reinit leaks D-Bus connections until `dbus-daemon` hits
+    /// `max_connections_per_user`.
     pub fn clear(&mut self) {
         self.adapter = None;
         self.scan_active = false;
         self.failed_acquisitions = 0;
+    }
+
+    pub fn clear_manager(&mut self) {
+        self.manager = None;
+        self.clear();
     }
 
     pub fn is_scan_active(&self) -> bool {
@@ -71,28 +94,84 @@ impl AdapterSlot {
 
 pub type SharedAdapter = Arc<Mutex<AdapterSlot>>;
 
-fn lock_slot(shared: &SharedAdapter) -> MutexGuard<'_, AdapterSlot> {
+fn lock_slot<M, A>(shared: &Arc<Mutex<AdapterSlot<M, A>>>) -> MutexGuard<'_, AdapterSlot<M, A>> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_dbus_transport_lost_message(message: &str) -> bool {
+    message.contains("org.freedesktop.DBus.Error.Disconnected")
+        || message.contains("D-Bus connection lost")
+        || message.contains("Read/write failed")
+        || message.contains("Sending message failed")
+        || message.contains("Disconnected from D-Bus")
+}
+
+fn is_dbus_transport_lost(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| is_dbus_transport_lost_message(&cause.to_string()))
 }
 
 async fn take_stored<T>(stored: &tokio::sync::Mutex<Option<T>>) -> Option<T> {
     stored.lock().await.take()
 }
 
-pub async fn setup_central(shared: &SharedAdapter) -> Result<Adapter> {
+async fn setup_central_with<M, A, FNew, FutNew, FAdapters, FutAdapters>(
+    shared: &Arc<Mutex<AdapterSlot<M, A>>>,
+    create_manager: FNew,
+    list_adapter: FAdapters,
+) -> Result<A>
+where
+    M: Clone,
+    A: Clone,
+    FNew: FnOnce() -> FutNew,
+    FutNew: std::future::Future<Output = Result<M>>,
+    FAdapters: FnOnce(&M) -> FutAdapters,
+    FutAdapters: std::future::Future<Output = Result<A>>,
+{
     if let Some(central) = lock_slot(shared).adapter.clone() {
         return Ok(central);
     }
 
-    let manager = Manager::new().await?;
-    let central = manager
-        .adapters()
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("No adapters found"))?;
+    let cached_manager = lock_slot(shared).manager.clone();
+    let manager = match cached_manager {
+        Some(manager) => manager,
+        None => {
+            let manager = create_manager().await?;
+            lock_slot(shared).manager = Some(manager.clone());
+            manager
+        }
+    };
+
+    let central = match list_adapter(&manager).await {
+        Ok(central) => central,
+        Err(err) => {
+            if is_dbus_transport_lost(&err) {
+                lock_slot(shared).clear_manager();
+            }
+            return Err(err);
+        }
+    };
     lock_slot(shared).adapter = Some(central.clone());
     Ok(central)
+}
+
+pub async fn setup_central(shared: &SharedAdapter) -> Result<Adapter> {
+    setup_central_with(
+        shared,
+        || async { Manager::new().await.map_err(anyhow::Error::from) },
+        |manager: &Manager| {
+            let manager = manager.clone();
+            async move {
+                manager
+                    .adapters()
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("No adapters found"))
+            }
+        },
+    )
+    .await
 }
 
 pub async fn stop_scan_if_active(central: &Adapter, shared: &SharedAdapter) {
@@ -402,7 +481,7 @@ mod tests {
 
     #[test]
     fn adapter_slot_defaults_to_empty_and_inactive() {
-        let slot = AdapterSlot::default();
+        let slot = AdapterSlot::<u32, u32>::default();
         assert!(slot.adapter.is_none());
         assert!(!slot.is_scan_active());
         assert_eq!(slot.failed_acquisitions(), 0);
@@ -410,7 +489,7 @@ mod tests {
 
     #[test]
     fn adapter_slot_tracks_scan_active_and_clear_resets_state() {
-        let mut slot = AdapterSlot::default();
+        let mut slot = AdapterSlot::<u32, u32>::default();
         slot.set_scan_active(true);
         assert!(slot.is_scan_active());
 
@@ -445,7 +524,7 @@ mod tests {
 
     #[test]
     fn five_failed_acquisitions_trigger_reinit_without_escalation() {
-        let mut slot = AdapterSlot::default();
+        let mut slot = AdapterSlot::<u32, u32>::default();
         slot.set_scan_active(true);
         for failed in 1..MAX_FAILED_ACQUISITIONS {
             assert!(!slot.record_acquisition_failure(), "reinit at {failed}");
@@ -461,7 +540,7 @@ mod tests {
 
     #[test]
     fn success_resets_failed_acquisition_count() {
-        let mut slot = AdapterSlot::default();
+        let mut slot = AdapterSlot::<u32, u32>::default();
         for _ in 0..4 {
             assert!(!slot.record_acquisition_failure());
         }
@@ -501,5 +580,89 @@ mod tests {
         recovered.clear();
         assert!(!recovered.is_scan_active());
         assert!(recovered.adapter.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_reinit_clears_adapter_without_recreating_manager() {
+        let shared: Arc<Mutex<AdapterSlot<u32, u32>>> =
+            Arc::new(Mutex::new(AdapterSlot::default()));
+        let manager_creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        for iteration in 0..300u32 {
+            let mgr_cnt = Arc::clone(&manager_creates);
+            let adp_cnt = Arc::clone(&adapter_lookups);
+
+            let adapter = setup_central_with(
+                &shared,
+                || async move {
+                    mgr_cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok(1u32)
+                },
+                |_| async move {
+                    adp_cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok(iteration)
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(adapter, iteration);
+            lock_slot(&shared).clear();
+        }
+
+        assert_eq!(manager_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter_lookups.load(Ordering::SeqCst), 300);
+    }
+
+    #[tokio::test]
+    async fn transient_adapter_error_retains_manager_while_transport_loss_clears_it() {
+        let shared: Arc<Mutex<AdapterSlot<u32, u32>>> =
+            Arc::new(Mutex::new(AdapterSlot::default()));
+        let manager_creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let err = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |_| async { Err(anyhow!("No adapters found")) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("No adapters found"));
+        assert_eq!(lock_slot(&shared).manager, Some(1));
+
+        let adapter = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |m| {
+                let m = *m;
+                async move { Ok(m * 10) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter, 10);
+        assert_eq!(manager_creates.load(Ordering::SeqCst), 1);
+
+        lock_slot(&shared).clear();
+        let err = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |_| async { Err(anyhow!("D-Bus connection lost")) },
+        )
+        .await
+        .unwrap_err();
+        assert!(is_dbus_transport_lost(&err));
+        assert!(lock_slot(&shared).manager.is_none());
+        assert!(lock_slot(&shared).adapter.is_none());
     }
 }
